@@ -1,0 +1,168 @@
+// Copyright 2026 Vasiliy Vdovin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package rscl
+
+import (
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+)
+
+// Client is a reusable HTTP/1.1 client bound to a single base URL. It owns
+// at most one persistent keep-alive connection at a time and executes
+// requests over it strictly sequentially in FIFO order.
+//
+// A Client holds no sockets and no goroutines while disconnected. It never
+// connects, reconnects, or retries implicitly: the caller drives the
+// connection lifecycle with Connect and Close. All methods are safe for
+// concurrent use.
+type Client struct {
+	ep      endpoint
+	headers Header // validated snapshot of the client-level headers
+	initErr error  // base URL or header error reported by Connect
+
+	connectMu sync.Mutex // serializes Connect and Close
+	session   atomic.Pointer[session]
+}
+
+// New creates a reusable client for baseURL ("http://host[:port]" or
+// "https://host[:port]") with optional client-level headers sent on every
+// request. Pass nil when no client-level headers are needed. New snapshots
+// headers, so later changes to them do not affect the Client. It opens no
+// sockets and starts no goroutines; an invalid baseURL or header is
+// reported by Connect.
+func New(baseURL string, headers *Header) *Client {
+	c := &Client{}
+	ep, err := parseBaseURL(baseURL)
+	if err != nil {
+		c.initErr = err
+		return c
+	}
+	c.ep = ep
+	c.headers = headers.clone()
+	if err := validateHeader(&c.headers); err != nil {
+		c.initErr = err
+	}
+	return c
+}
+
+// Connect dials the base URL and starts a new session. It blocks until the
+// TCP (and TLS) connection is established, bounded by an internal 5 second
+// dial timeout, and never sends an HTTP request. It returns
+// ErrAlreadyConnected while a session is active.
+func (c *Client) Connect() error {
+	if c == nil {
+		fatalFn("rscl: Connect called on a nil *Client")
+		return ErrNotConnected
+	}
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	if c.initErr != nil {
+		return c.initErr
+	}
+	if c.session.Load() != nil {
+		return ErrAlreadyConnected
+	}
+	conn, err := dial(c.ep)
+	if err != nil {
+		return err
+	}
+	s := newSession(c, conn)
+	c.session.Store(s)
+	s.start()
+	return nil
+}
+
+// Close immediately tears down the active session and waits for its
+// background goroutines to exit. Queued and in-flight requests return
+// ErrConnectionClosed. Close is a no-op returning nil when not connected.
+func (c *Client) Close() error {
+	if c == nil {
+		fatalFn("rscl: Close called on a nil *Client")
+		return nil
+	}
+	c.connectMu.Lock()
+	defer c.connectMu.Unlock()
+	s := c.session.Load()
+	if s == nil {
+		return nil
+	}
+	s.teardown(errClosedByCaller)
+	s.wg.Wait()
+	if s.closeErr != nil && !errors.Is(s.closeErr, net.ErrClosed) {
+		return s.closeErr
+	}
+	return nil
+}
+
+// IsConnected reports whether a session is currently active.
+func (c *Client) IsConnected() bool {
+	if c == nil {
+		fatalFn("rscl: IsConnected called on a nil *Client")
+		return false
+	}
+	return c.session.Load() != nil
+}
+
+// Get sends a GET request. Pass nil headers or query when not needed.
+func (c *Client) Get(path string, headers *Header, query *Query) (*Response, error) {
+	return c.do("GET", path, nil, headers, query)
+}
+
+// Delete sends a DELETE request. Pass nil headers or query when not needed.
+func (c *Client) Delete(path string, headers *Header, query *Query) (*Response, error) {
+	return c.do("DELETE", path, nil, headers, query)
+}
+
+// Post sends a POST request with body (nil sends "Content-Length: 0").
+// Pass nil headers or query when not needed.
+func (c *Client) Post(path string, body []byte, headers *Header, query *Query) (*Response, error) {
+	return c.do("POST", path, body, headers, query)
+}
+
+// Put sends a PUT request with body (nil sends "Content-Length: 0").
+// Pass nil headers or query when not needed.
+func (c *Client) Put(path string, body []byte, headers *Header, query *Query) (*Response, error) {
+	return c.do("PUT", path, body, headers, query)
+}
+
+// do encodes the request on the caller's goroutine, enqueues it on the
+// active session, and waits for its outcome. It never retains body,
+// headers, or query.
+func (c *Client) do(method, path string, body []byte, headers *Header, query *Query) (*Response, error) {
+	if c == nil {
+		fatalFn("rscl: " + method + " called on a nil *Client")
+		return nil, ErrNotConnected
+	}
+	rb := acquireRequestBuf()
+	var err error
+	rb.b, err = appendRequest(rb.b, method, c.ep.hostHeader, path, &c.headers, headers, query, body)
+	if err != nil {
+		releaseRequestBuf(rb)
+		return nil, err
+	}
+	s := c.session.Load()
+	if s == nil {
+		releaseRequestBuf(rb)
+		return nil, ErrNotConnected
+	}
+	j := newJob(method, rb)
+	if err := s.enqueue(j); err != nil {
+		releaseRequestBuf(rb)
+		return nil, err
+	}
+	return s.wait(j)
+}
