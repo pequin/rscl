@@ -121,6 +121,13 @@ func TestParseBaseURLInvalid(t *testing.T) {
 		"http://example.com#",
 		"http://[::1",
 		"http://exa mple.com",
+		"http://0%250",
+		"http://0:%25:1",
+		"http://foo:bar:80",
+		"http://::1:80",
+		"http://evil%ff.com",
+		"http://[127.0.0.1]:80",
+		"http://example.com/%2F",
 	}
 	for _, raw := range cases {
 		if _, err := parseBaseURL(raw); !errors.Is(err, ErrInvalidURL) {
@@ -375,11 +382,11 @@ func TestDialTCPTimeoutAndIPv6FallbackTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := dialWith(ep, time.Now().Add(80*time.Millisecond), func(network, _ string, deadline time.Time) (net.Conn, error) {
+	conn, err := dialWith(ep, time.Now().Add(80*time.Millisecond), nil, func(network, _ string, deadline time.Time, abort <-chan struct{}) (net.Conn, error) {
 		if network == "tcp4" {
-			return defaultDialNet("tcp4", net.JoinHostPort("127.0.0.1", closedPort), deadline)
+			return defaultDialNet("tcp4", net.JoinHostPort("127.0.0.1", closedPort), deadline, abort)
 		}
-		return defaultDialNet("tcp6", net.JoinHostPort("::1", closedPort), time.Now().Add(-time.Millisecond))
+		return defaultDialNet("tcp6", net.JoinHostPort("::1", closedPort), time.Now().Add(-time.Millisecond), abort)
 	})
 	if err == nil {
 		_ = conn.Close()

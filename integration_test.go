@@ -32,6 +32,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -593,6 +594,130 @@ func TestIntegrationLargeBodyNotRetainedByPool(t *testing.T) {
 	}
 }
 
+func TestChaosAndBufferEvictionSoak(t *testing.T) {
+	checkGoroutines(t)
+	smallPlain := []byte(`{"symbol":"BTCUSDT","bid":"95000.10","ask":"95000.20","ts":1700000000000}`)
+	mediumPlain := snapshot(t, 350)
+	mediumGzip := gzipBytes(t, mediumPlain)
+	spikePlain := bytes.Repeat([]byte(`{"px":"100.00","sz":"1.00"},`), (defaultMaxPooledBodyCap+131072)/28+1)
+	spikeGzip := gzipBytes(t, spikePlain)
+
+	writeRaw := func(conn net.Conn, extra string, body []byte) error {
+		if _, err := fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n", extra, len(body)); err != nil {
+			return err
+		}
+		_, err := conn.Write(body)
+		return err
+	}
+
+	srv := newRawServer(t, func(conn net.Conn, br *bufio.Reader) {
+		for {
+			req, _, err := readReq(br)
+			if err != nil {
+				return
+			}
+			_ = req.Body.Close()
+			switch req.URL.Path {
+			case "/gz":
+				if writeRaw(conn, "Content-Encoding: gzip\r\n", mediumGzip) != nil {
+					return
+				}
+			case "/spike-plain":
+				if writeRaw(conn, "", spikePlain) != nil {
+					return
+				}
+			case "/spike-gz":
+				if writeRaw(conn, "Content-Encoding: gzip\r\n", spikeGzip) != nil {
+					return
+				}
+			case "/close":
+				if writeRaw(conn, "Connection: close\r\n", smallPlain) != nil {
+					return
+				}
+				return
+			default:
+				if writeRaw(conn, "", smallPlain) != nil {
+					return
+				}
+			}
+		}
+	})
+
+	c := New(srv.url(), nil)
+	if err := c.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+
+	totalRequests := 2400
+	if testing.Short() {
+		totalRequests = 600
+	}
+
+	runStep := func(i int) {
+		path := "/small"
+		wantLen := len(smallPlain)
+		switch {
+		case i > 0 && i%120 == 0:
+			path = "/close"
+		case i%97 == 0:
+			path = "/spike-plain"
+			wantLen = len(spikePlain)
+		case i%89 == 0:
+			path = "/spike-gz"
+			wantLen = len(spikePlain)
+		case i%3 == 0:
+			path = "/gz"
+			wantLen = len(mediumPlain)
+		}
+		resp, err := c.Get(path, nil, nil)
+		if err != nil {
+			t.Fatalf("step %d (%s): %v", i, path, err)
+		}
+		if len(resp.Body) != wantLen {
+			resp.Release()
+			t.Fatalf("step %d (%s): len(Body) = %d, want %d", i, path, len(resp.Body), wantLen)
+		}
+		// Periodically omit Release() to verify GC reclaims unreferenced
+		// pooled buffers cleanly without memory leaks.
+		if i%37 != 0 {
+			resp.Release()
+		}
+		if path == "/close" {
+			if c.IsConnected() {
+				t.Fatalf("step %d: still connected after Connection: close", i)
+			}
+			if err := c.Connect(); err != nil {
+				t.Fatalf("step %d reconnect: %v", i, err)
+			}
+		}
+	}
+
+	const warmup = 150
+	for i := 0; i < warmup; i++ {
+		runStep(i)
+	}
+	runtime.GC()
+	runtime.GC()
+	var warmMem runtime.MemStats
+	runtime.ReadMemStats(&warmMem)
+
+	for i := warmup; i < totalRequests; i++ {
+		runStep(i)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var endMem runtime.MemStats
+	runtime.ReadMemStats(&endMem)
+	if endMem.HeapAlloc > warmMem.HeapAlloc+8<<20 {
+		t.Fatalf("post-soak HeapAlloc grew excessively: warm=%d end=%d", warmMem.HeapAlloc, endMem.HeapAlloc)
+	}
+}
+
 func BenchmarkClientGet(b *testing.B) {
 	c := New(keepAliveServer(b, "", `{"symbol":"BTCUSDT","price":"42000.00"}`), nil)
 	if err := c.Connect(); err != nil {
@@ -664,7 +789,7 @@ func TestRepositoryPurity(t *testing.T) {
 			continue
 		}
 		_, isRequired := requiredFiles[name]
-		isGo := !strings.HasPrefix(name, ".") && filepath.Ext(name) == ".go"
+		isGo := isValidGoFilename(name)
 		if !isRequired && !isGo {
 			t.Errorf("unexpected file %q", name)
 			continue
@@ -707,6 +832,20 @@ func TestRepositoryPurity(t *testing.T) {
 	if data, ok := files["LICENSE"]; ok {
 		verifyLicense(t, string(data))
 	}
+}
+
+func isValidGoFilename(name string) bool {
+	if filepath.Ext(name) != ".go" || len(name) <= len(".go") {
+		return false
+	}
+	base := name[:len(name)-len(".go")]
+	for i := 0; i < len(base); i++ {
+		c := base[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func verifyFileFormat(t *testing.T, name string, data []byte) {

@@ -125,6 +125,9 @@ func parseResponse(br *bufio.Reader, method string, resp *Response, scratch *[]b
 			resp.StatusCode = code
 			break
 		}
+		if hasHeader(resp.headers, "Transfer-Encoding") || hasHeader(resp.headers, "Content-Length") {
+			return "", false, fmt.Errorf("%w: framing header in interim %d response", ErrProtocol, code)
+		}
 		clear(resp.headers)
 		resp.headers = resp.headers[:0]
 	}
@@ -142,7 +145,26 @@ func parseResponse(br *bufio.Reader, method string, resp *Response, scratch *[]b
 	}
 
 	switch {
-	case method == "HEAD" || resp.StatusCode == 204 || resp.StatusCode == 304:
+	case resp.StatusCode == 204:
+		if hasHeader(resp.headers, "Transfer-Encoding") {
+			return "", false, fmt.Errorf("%w: transfer-encoding in 204 response", ErrProtocol)
+		}
+		hasNonZero, clErr := validateMetadataContentLength(resp.headers)
+		if clErr != nil {
+			return "", false, clErr
+		}
+		if hasNonZero {
+			return "", false, fmt.Errorf("%w: non-zero content-length in 204 response", ErrProtocol)
+		}
+		return contentEncoding, closeAfter, nil
+	case method == "HEAD" || resp.StatusCode == 304:
+		if hasHeader(resp.headers, "Transfer-Encoding") {
+			if err = checkChunked(resp.headers); err != nil {
+				return "", false, err
+			}
+		} else if _, err = validateMetadataContentLength(resp.headers); err != nil {
+			return "", false, err
+		}
 		return contentEncoding, closeAfter, nil
 	case hasHeader(resp.headers, "Transfer-Encoding"):
 		if err = checkChunked(resp.headers); err != nil {
@@ -424,8 +446,8 @@ func hasHeader(headers []headerKV, name string) bool {
 }
 
 // responseContentEncoding returns the single non-identity Content-Encoding,
-// or "" when absent or identity. Multiple Content-Encoding fields fail with
-// ErrProtocol.
+// or "" when absent or identity. Multiple Content-Encoding fields or
+// unsupported codings fail with ErrProtocol.
 func responseContentEncoding(headers []headerKV) (string, error) {
 	var enc string
 	var seen bool
@@ -438,7 +460,11 @@ func responseContentEncoding(headers []headerKV) (string, error) {
 		}
 		enc, seen = headers[i].value, true
 	}
-	if enc == "" || strings.EqualFold(enc, "identity") {
+	gz, err := isGzipEncoding(enc)
+	if err != nil {
+		return "", err
+	}
+	if !gz {
 		return "", nil
 	}
 	return enc, nil
@@ -487,6 +513,47 @@ func checkChunked(headers []headerKV) error {
 		}
 	}
 	return nil
+}
+
+// validateMetadataContentLength validates Content-Length syntax and
+// cross-field equality on responses without a wire body (HEAD, 204, 304)
+// without enforcing defaultMaxBodySize on representation metadata.
+func validateMetadataContentLength(headers []headerKV) (hasNonZero bool, err error) {
+	var canon string
+	var seen bool
+	for i := range headers {
+		if headers[i].name != "Content-Length" {
+			continue
+		}
+		list := headers[i].value
+		for {
+			var item string
+			idx := strings.IndexByte(list, ',')
+			if idx >= 0 {
+				item, list = list[:idx], list[idx+1:]
+			} else {
+				item = list
+			}
+			item = trimOWS(item)
+			if item == "" {
+				return false, fmt.Errorf("%w: empty content-length", ErrProtocol)
+			}
+			for j := 0; j < len(item); j++ {
+				if item[j] < '0' || item[j] > '9' {
+					return false, fmt.Errorf("%w: invalid content-length", ErrProtocol)
+				}
+			}
+			c := trimLeadingZeros(item)
+			if seen && c != canon {
+				return false, fmt.Errorf("%w: conflicting content-length values", ErrProtocol)
+			}
+			canon, seen = c, true
+			if idx < 0 {
+				break
+			}
+		}
+	}
+	return seen && canon != "0", nil
 }
 
 // responseContentLength returns the declared body length. ok is false when
@@ -662,22 +729,40 @@ func readUntilEOF(br *bufio.Reader, dst *[]byte) error {
 }
 
 // readChunked decodes a chunked body into *dst and discards trailers.
+// Non-minimal chunk-size bytes (redundant leading zeros, whitespace, and
+// chunk extensions) share a single defaultMaxHeaderBytes metadata budget with
+// trailers, while total chunk-framing bytes are bounded by
+// defaultMaxPooledBodyCap.
 func readChunked(br *bufio.Reader, dst *[]byte, st *parseState) error {
 	buf := (*dst)[:0]
 	defer func() { *dst = buf }()
-	var total int64
+	var (
+		total        int64
+		metaBudget   = defaultMaxHeaderBytes
+		framingBytes int
+	)
 	for {
-		budget := defaultMaxHeaderBytes
-		line, err := readLine(br, st, &budget)
+		lineCap := min(defaultMaxHeaderBytes, metaBudget+64)
+		rawLine, err := readLine(br, st, &lineCap)
 		if err != nil {
 			return eofError(err, false)
 		}
-		if line, err = stripCRLF(line); err != nil {
-			return err
-		}
-		size, err := parseChunkSize(line)
+		rawLen := len(rawLine)
+		line, err := stripCRLF(rawLine)
 		if err != nil {
 			return err
+		}
+		size, overhead, err := parseChunkSize(line)
+		if err != nil {
+			return err
+		}
+		if overhead > metaBudget {
+			return fmt.Errorf("%w: chunk metadata exceeds %d bytes", ErrResponseTooLarge, defaultMaxHeaderBytes)
+		}
+		metaBudget -= overhead
+		framingBytes += rawLen
+		if framingBytes > defaultMaxPooledBodyCap {
+			return fmt.Errorf("%w: chunk framing exceeds %d bytes", ErrResponseTooLarge, defaultMaxPooledBodyCap)
 		}
 		if size == 0 {
 			break
@@ -701,8 +786,12 @@ func readChunked(br *bufio.Reader, dst *[]byte, st *parseState) error {
 		if err := expectCRLF(br); err != nil {
 			return err
 		}
+		framingBytes += 2
+		if framingBytes > defaultMaxPooledBodyCap {
+			return fmt.Errorf("%w: chunk framing exceeds %d bytes", ErrResponseTooLarge, defaultMaxPooledBodyCap)
+		}
 	}
-	return discardTrailers(br, st)
+	return discardTrailers(br, st, &metaBudget, &framingBytes)
 }
 
 // expectCRLF consumes the "\r\n" that terminates chunk data.
@@ -719,8 +808,10 @@ func expectCRLF(br *bufio.Reader) error {
 	return nil
 }
 
-// parseChunkSize parses "hex-size [BWS ; extensions]" without CRLF.
-func parseChunkSize(line []byte) (int64, error) {
+// parseChunkSize parses "hex-size [BWS ; extensions]" without CRLF and
+// returns the chunk size alongside the number of non-minimal bytes (redundant
+// leading zeros, whitespace, and chunk extensions).
+func parseChunkSize(line []byte) (size int64, overhead int, err error) {
 	var n int64
 	i := 0
 	for ; i < len(line); i++ {
@@ -729,23 +820,31 @@ func parseChunkSize(line []byte) (int64, error) {
 			break
 		}
 		if n > (1<<62)>>4 {
-			return 0, fmt.Errorf("%w: chunk size overflow", ErrProtocol)
+			return 0, 0, fmt.Errorf("%w: chunk size overflow", ErrProtocol)
 		}
 		n = n<<4 | int64(d)
 	}
 	if i == 0 {
-		return 0, fmt.Errorf("%w: invalid chunk size", ErrProtocol)
+		return 0, 0, fmt.Errorf("%w: invalid chunk size", ErrProtocol)
 	}
 	rest := trimOWSBytes(line[i:])
 	if len(rest) > 0 && rest[0] != ';' {
-		return 0, fmt.Errorf("%w: invalid chunk size", ErrProtocol)
+		return 0, 0, fmt.Errorf("%w: invalid chunk size", ErrProtocol)
 	}
 	for _, c := range rest {
 		if isInvalidFieldByte(c) {
-			return 0, fmt.Errorf("%w: control byte in chunk extension", ErrProtocol)
+			return 0, 0, fmt.Errorf("%w: control byte in chunk extension", ErrProtocol)
 		}
 	}
-	return n, nil
+	leadingZeros := 0
+	for leadingZeros < i && line[leadingZeros] == '0' {
+		leadingZeros++
+	}
+	minDigits := i - leadingZeros
+	if minDigits == 0 {
+		minDigits = 1
+	}
+	return n, len(line) - minDigits, nil
 }
 
 // unhex decodes a single hexadecimal digit.
@@ -762,13 +861,17 @@ func unhex(c byte) (byte, bool) {
 }
 
 // discardTrailers parses and drops trailer fields up to the final empty
-// line, bounded by defaultMaxHeaderBytes.
-func discardTrailers(br *bufio.Reader, st *parseState) error {
-	budget := defaultMaxHeaderBytes
+// line, charging wire bytes against the shared chunk metadata and framing
+// budgets.
+func discardTrailers(br *bufio.Reader, st *parseState, budget, framingBytes *int) error {
 	for {
-		line, err := readLine(br, st, &budget)
+		line, err := readLine(br, st, budget)
 		if err != nil {
 			return eofError(err, false)
+		}
+		*framingBytes += len(line)
+		if *framingBytes > defaultMaxPooledBodyCap {
+			return fmt.Errorf("%w: chunk framing exceeds %d bytes", ErrResponseTooLarge, defaultMaxPooledBodyCap)
 		}
 		if line, err = stripCRLF(line); err != nil {
 			return err

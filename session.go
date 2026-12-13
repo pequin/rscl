@@ -148,7 +148,7 @@ func (s *session) teardown(cause error) {
 	s.once.Do(func() {
 		s.err = cause
 		s.client.session.CompareAndSwap(s, nil)
-		s.closeErr = s.conn.Close()
+		s.closeErr = closeTransport(s.conn)
 		close(s.stop)
 		for {
 			select {

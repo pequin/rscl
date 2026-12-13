@@ -19,11 +19,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -996,7 +998,7 @@ func TestClientConcurrentLifecycleStress(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < lifecycleIters; i++ {
 				err := c.Connect()
-				if err != nil && !errors.Is(err, ErrAlreadyConnected) {
+				if err != nil && !errors.Is(err, ErrAlreadyConnected) && !errors.Is(err, ErrConnectionClosed) {
 					t.Errorf("Connect: unexpected error %v", err)
 					return
 				}
@@ -1076,4 +1078,427 @@ func TestClientConcurrentLifecycleStress(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Fatalf("post-stress Close: %v", err)
 	}
+}
+
+// zeroWindowConn wraps a net.Conn and, once blackhole is enabled, stalls
+// every Write until Close is called or the write deadline expires.
+type zeroWindowConn struct {
+	net.Conn
+	blackhole   atomic.Bool
+	inWrite     atomic.Bool
+	closeOnce   sync.Once
+	closedCh    chan struct{}
+	mu          sync.Mutex
+	writeExpire time.Time
+	deadlineSig chan struct{}
+}
+
+func newZeroWindowConn(raw net.Conn) *zeroWindowConn {
+	return &zeroWindowConn{
+		Conn:        raw,
+		closedCh:    make(chan struct{}),
+		deadlineSig: make(chan struct{}, 1),
+	}
+}
+
+func (z *zeroWindowConn) setWriteExpire(t time.Time) {
+	z.mu.Lock()
+	z.writeExpire = t
+	z.mu.Unlock()
+	select {
+	case z.deadlineSig <- struct{}{}:
+	default:
+	}
+}
+
+func (z *zeroWindowConn) SetDeadline(t time.Time) error {
+	z.setWriteExpire(t)
+	return z.Conn.SetDeadline(t)
+}
+
+func (z *zeroWindowConn) SetWriteDeadline(t time.Time) error {
+	z.setWriteExpire(t)
+	return z.Conn.SetWriteDeadline(t)
+}
+
+func (z *zeroWindowConn) Write(p []byte) (int, error) {
+	if !z.blackhole.Load() {
+		return z.Conn.Write(p)
+	}
+	z.inWrite.Store(true)
+	defer z.inWrite.Store(false)
+	for {
+		select {
+		case <-z.closedCh:
+			return 0, net.ErrClosed
+		default:
+		}
+		z.mu.Lock()
+		dl := z.writeExpire
+		z.mu.Unlock()
+		if !dl.IsZero() {
+			d := time.Until(dl)
+			if d <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer := time.NewTimer(d)
+			select {
+			case <-z.closedCh:
+				timer.Stop()
+				return 0, net.ErrClosed
+			case <-timer.C:
+				return 0, os.ErrDeadlineExceeded
+			case <-z.deadlineSig:
+				timer.Stop()
+			}
+			continue
+		}
+		select {
+		case <-z.closedCh:
+			return 0, net.ErrClosed
+		case <-z.deadlineSig:
+		}
+	}
+}
+
+func (z *zeroWindowConn) Close() error {
+	z.closeOnce.Do(func() { close(z.closedCh) })
+	return z.Conn.Close()
+}
+
+func startTLS13EchoServer(t *testing.T) (addr string, pool *x509.CertPool) {
+	t.Helper()
+	cert, certPool := testCert(t)
+	ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"http/1.1"},
+		MinVersion:   tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer func() { _ = closeTransport(c) }()
+				tc := c.(*tls.Conn)
+				if err := tc.Handshake(); err != nil {
+					return
+				}
+				echoHandler(tc, bufio.NewReader(tc))
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return ln.Addr().String(), certPool
+}
+
+func TestTLS13CloseOnZeroWindowBlackholeFastAndClean(t *testing.T) {
+	addr, pool := startTLS13EchoServer(t)
+
+	newBlackholeTLSClient := func(t *testing.T) (*Client, *zeroWindowConn, net.Conn) {
+		t.Helper()
+		c := New("https://"+addr, nil)
+		c.ep.rootCAs = pool
+		rawConn, err := net.DialTimeout("tcp4", c.ep.addr, defaultDialTimeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := newZeroWindowConn(rawConn)
+		tlsConn, err := handshakeTLS(zw, c.ep, time.Now().Add(defaultDialTimeout))
+		if err != nil {
+			t.Fatalf("handshakeTLS: %v", err)
+		}
+		if v := tlsConn.(*tls.Conn).ConnectionState().Version; v != tls.VersionTLS13 {
+			_ = closeTransport(tlsConn)
+			t.Fatalf("TLS version = %#x, want TLS 1.3", v)
+		}
+		s := newSession(c, tlsConn)
+		c.lastSession = s
+		c.session.Store(s)
+		s.start()
+		t.Cleanup(func() { _ = c.Close() })
+		return c, zw, tlsConn
+	}
+
+	t.Run("idle_after_disarmed_write_deadline", func(t *testing.T) {
+		checkGoroutines(t)
+		c, zw, _ := newBlackholeTLSClient(t)
+		resp, err := c.Get("/warm", nil, nil)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		resp.Release()
+
+		zw.blackhole.Store(true)
+		start := time.Now()
+		err = c.Close()
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Close returned spurious error: %v", err)
+		}
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("Close stalled for %v on zero-window TLS peer, want < 100ms", elapsed)
+		}
+		if c.IsConnected() {
+			t.Fatal("IsConnected = true after Close")
+		}
+	})
+
+	t.Run("active_blocked_tls_write", func(t *testing.T) {
+		checkGoroutines(t)
+		c, zw, _ := newBlackholeTLSClient(t)
+		zw.blackhole.Store(true)
+
+		postErr := make(chan error, 1)
+		go func() {
+			resp, err := c.Post("/stalled", bytes.Repeat([]byte("a"), 64*1024), nil, nil)
+			resp.Release()
+			postErr <- err
+		}()
+		waitFor(t, "writeLoop blocked in zero-window Write", zw.inWrite.Load)
+
+		start := time.Now()
+		err := c.Close()
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("Close stalled for %v during active Write, want < 100ms", elapsed)
+		}
+		select {
+		case perr := <-postErr:
+			if !errors.Is(perr, ErrConnectionClosed) {
+				t.Fatalf("Post err = %v, want ErrConnectionClosed", perr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Post remained blocked after Close")
+		}
+	})
+
+	t.Run("read_timeout_teardown_skips_close_notify_stall", func(t *testing.T) {
+		checkGoroutines(t)
+		c, zw, tlsConn := newBlackholeTLSClient(t)
+		s := c.session.Load()
+		zw.blackhole.Store(true)
+
+		start := time.Now()
+		if err := tlsConn.SetReadDeadline(start.Add(25 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-s.stop:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("readLoop timeout teardown stalled in closeNotify")
+		}
+		s.wg.Wait()
+		elapsed := time.Since(start)
+		if elapsed >= 250*time.Millisecond {
+			t.Fatalf("timeout teardown took %v, want < 250ms", elapsed)
+		}
+		if !errors.Is(s.err, ErrTimeout) {
+			t.Fatalf("teardown cause = %v, want ErrTimeout", s.err)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close after timeout teardown = %v", err)
+		}
+	})
+}
+
+func TestCloseAbortsInFlightConnectFast(t *testing.T) {
+	t.Run("stalled_tls_handshake", func(t *testing.T) {
+		checkGoroutines(t)
+		cert, pool := testCert(t)
+		ln := listenTCP(t, "tcp4", "127.0.0.1:0")
+		var serveTLS atomic.Bool
+		stalledAccepted := make(chan struct{}, 1)
+		releaseStalled := make(chan struct{})
+		var srvWG sync.WaitGroup
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
+			for {
+				raw, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				srvWG.Add(1)
+				go func(conn net.Conn) {
+					defer srvWG.Done()
+					defer func() { _ = closeTransport(conn) }()
+					if !serveTLS.Load() {
+						select {
+						case stalledAccepted <- struct{}{}:
+						default:
+						}
+						<-releaseStalled
+						return
+					}
+					tc := tls.Server(conn, &tls.Config{
+						Certificates: []tls.Certificate{cert},
+						NextProtos:   []string{"http/1.1"},
+						MinVersion:   tls.VersionTLS13,
+					})
+					if err := tc.Handshake(); err != nil {
+						return
+					}
+					echoHandler(tc, bufio.NewReader(tc))
+				}(raw)
+			}
+		}()
+		t.Cleanup(func() {
+			close(releaseStalled)
+			_ = ln.Close()
+			srvWG.Wait()
+		})
+
+		c := New("https://"+ln.Addr().String(), nil)
+		c.ep.rootCAs = pool
+		t.Cleanup(func() { _ = c.Close() })
+
+		connectErr := make(chan error, 1)
+		go func() {
+			connectErr <- c.Connect()
+		}()
+		<-stalledAccepted
+		time.Sleep(10 * time.Millisecond)
+
+		start := time.Now()
+		closeErr := c.Close()
+		elapsed := time.Since(start)
+		if closeErr != nil {
+			t.Fatalf("Close: %v", closeErr)
+		}
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("Close blocked for %v during stalled TLS handshake, want < 100ms", elapsed)
+		}
+		select {
+		case err := <-connectErr:
+			if !errors.Is(err, ErrConnectionClosed) {
+				t.Fatalf("aborted Connect err = %v, want ErrConnectionClosed", err)
+			}
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("Connect did not return promptly after Close")
+		}
+		if c.IsConnected() {
+			t.Fatal("IsConnected = true after aborted Connect")
+		}
+
+		// Immediate subsequent Connect to a healthy TLS server must succeed.
+		serveTLS.Store(true)
+		if err := c.Connect(); err != nil {
+			t.Fatalf("subsequent Connect: %v", err)
+		}
+		resp, err := c.Get("/healthy", nil, nil)
+		if err != nil {
+			t.Fatalf("Get after reconnect: %v", err)
+		}
+		if !strings.Contains(string(resp.Body), "GET /healthy\n") {
+			t.Fatalf("unexpected body %q", resp.Body)
+		}
+		resp.Release()
+		if err := c.Close(); err != nil {
+			t.Fatalf("final Close: %v", err)
+		}
+	})
+
+	t.Run("stalled_tcp_dial", func(t *testing.T) {
+		checkGoroutines(t)
+		srv := newRawServer(t, echoHandler)
+		_, port, err := net.SplitHostPort(srv.ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Exercise defaultDialNet's net.Dialer Cancel path directly.
+		preCanceled := make(chan struct{})
+		close(preCanceled)
+		if conn, derr := defaultDialNet("tcp4", srv.ln.Addr().String(), time.Now().Add(time.Second), preCanceled); derr == nil {
+			_ = conn.Close()
+			t.Fatal("defaultDialNet with closed abort channel unexpectedly succeeded")
+		}
+
+		var stallDial atomic.Bool
+		stallDial.Store(true)
+		var dialCalls atomic.Int32
+		dialStarted := make(chan struct{}, 1)
+
+		// Use localhost (domain name) to also verify tcp6 fallback is skipped on abort.
+		c := New("http://localhost:"+port, nil)
+		c.ep.dialNet = func(network, addr string, deadline time.Time, abort <-chan struct{}) (net.Conn, error) {
+			if !stallDial.Load() {
+				return defaultDialNet(network, addr, deadline, abort)
+			}
+			dialCalls.Add(1)
+			select {
+			case dialStarted <- struct{}{}:
+			default:
+			}
+			timer := time.NewTimer(time.Until(deadline))
+			defer timer.Stop()
+			select {
+			case <-abort:
+				return nil, errors.New("operation was canceled")
+			case <-timer.C:
+				return nil, os.ErrDeadlineExceeded
+			}
+		}
+		t.Cleanup(func() { _ = c.Close() })
+
+		connectErr := make(chan error, 1)
+		go func() {
+			connectErr <- c.Connect()
+		}()
+		<-dialStarted
+
+		start := time.Now()
+		closeErr := c.Close()
+		elapsed := time.Since(start)
+		if closeErr != nil {
+			t.Fatalf("Close: %v", closeErr)
+		}
+		if elapsed >= 100*time.Millisecond {
+			t.Fatalf("Close blocked for %v during stalled TCP dial, want < 100ms", elapsed)
+		}
+		select {
+		case err := <-connectErr:
+			if !errors.Is(err, ErrConnectionClosed) {
+				t.Fatalf("aborted Connect err = %v, want ErrConnectionClosed", err)
+			}
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("Connect did not return promptly after Close")
+		}
+		if got := dialCalls.Load(); got != 1 {
+			t.Fatalf("dialNet called %d times, want 1 (tcp6 fallback must be skipped on abort)", got)
+		}
+		if c.IsConnected() {
+			t.Fatal("IsConnected = true after aborted TCP Connect")
+		}
+
+		stallDial.Store(false)
+		if err := c.Connect(); err != nil {
+			t.Fatalf("subsequent Connect: %v", err)
+		}
+		resp, err := c.Get("/after-abort", nil, nil)
+		if err != nil {
+			t.Fatalf("Get after reconnect: %v", err)
+		}
+		resp.Release()
+		if err := c.Close(); err != nil {
+			t.Fatalf("final Close: %v", err)
+		}
+	})
 }

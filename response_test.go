@@ -155,7 +155,11 @@ func TestParseNoBodyResponses(t *testing.T) {
 		raw    string
 	}{
 		{"HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"},
-		{"GET", "HTTP/1.1 204 No Content\r\nContent-Length: 100\r\n\r\n"},
+		{"HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n"},
+		{"HEAD", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"},
+		{"GET", "HTTP/1.1 204 No Content\r\n\r\n"},
+		{"GET", "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"},
+		{"GET", "HTTP/1.1 304 Not Modified\r\nContent-Length: 99999999999\r\n\r\n"},
 		{"GET", "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n"},
 	}
 	for _, tc := range cases {
@@ -249,36 +253,109 @@ func TestParseTrailerLimit(t *testing.T) {
 	}
 }
 
+func TestParseChunkedExtensionBudgetSharedAcrossChunks(t *testing.T) {
+	head := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+	ext40k := ";ext=" + strings.Repeat("e", 40*1024)
+
+	// Two chunks each carrying 40 KiB of chunk extensions exceed the single
+	// shared 64 KiB metadata budget across the chunked body.
+	twoExt := head + "1" + ext40k + "\r\nx\r\n1" + ext40k + "\r\ny\r\n0\r\n\r\n"
+	if p := parseRaw(t, "GET", twoExt); !errors.Is(p.err, ErrResponseTooLarge) {
+		t.Fatalf("two 40 KiB chunk extensions: err = %v, want ErrResponseTooLarge", p.err)
+	}
+
+	// Chunk extensions and trailers share the same 64 KiB metadata budget.
+	extPlusTrailer := head + "1" + ext40k + "\r\nx\r\n0\r\nX-T: " + strings.Repeat("t", 30*1024) + "\r\n\r\n"
+	if p := parseRaw(t, "GET", extPlusTrailer); !errors.Is(p.err, ErrResponseTooLarge) {
+		t.Fatalf("40 KiB ext + 30 KiB trailer: err = %v, want ErrResponseTooLarge", p.err)
+	}
+
+	// Redundant leading zeros on chunk-size lines also charge the shared budget.
+	var zeroPad strings.Builder
+	zeroPad.WriteString(head)
+	padChunk := strings.Repeat("0", 10000) + "1\r\nx\r\n"
+	for i := 0; i < 8; i++ {
+		zeroPad.WriteString(padChunk)
+	}
+	zeroPad.WriteString("0\r\n\r\n")
+	if p := parseRaw(t, "GET", zeroPad.String()); !errors.Is(p.err, ErrResponseTooLarge) {
+		t.Fatalf("leading-zero chunk flood: err = %v, want ErrResponseTooLarge", p.err)
+	}
+
+	// 1-byte micro-chunks without extensions hit the 1 MiB total framing cap.
+	micro := head + strings.Repeat("1\r\nx\r\n", defaultMaxPooledBodyCap/5+10) + "0\r\n\r\n"
+	if p := parseRaw(t, "GET", micro); !errors.Is(p.err, ErrResponseTooLarge) {
+		t.Fatalf("micro-chunk flood: err = %v, want ErrResponseTooLarge", p.err)
+	}
+
+	// Legitimate multi-thousand-chunk 16 MiB body without extensions succeeds.
+	const chunkSize = 4096
+	const numChunks = int(defaultMaxBodySize) / chunkSize
+	chunkBlock := "1000\r\n" + strings.Repeat("z", chunkSize) + "\r\n"
+	var validLarge strings.Builder
+	validLarge.Grow(len(head) + numChunks*len(chunkBlock) + 5)
+	validLarge.WriteString(head)
+	for i := 0; i < numChunks; i++ {
+		validLarge.WriteString(chunkBlock)
+	}
+	validLarge.WriteString("0\r\n\r\n")
+	p := mustParse(t, "GET", validLarge.String())
+	if int64(len(p.resp.Body)) != defaultMaxBodySize {
+		t.Fatalf("valid multi-chunk 16 MiB len = %d, want %d", len(p.resp.Body), defaultMaxBodySize)
+	}
+}
+
 func TestParseSmugglingAndFraming(t *testing.T) {
 	cases := []struct {
-		name string
-		raw  string
-		want error
+		name   string
+		method string
+		raw    string
+		want   error
 	}{
-		{"te and cl", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n", ErrProtocol},
-		{"cl and te", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", ErrProtocol},
-		{"gzip te", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", ErrProtocol},
-		{"multi coding te", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", ErrProtocol},
-		{"duplicate te", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", ErrProtocol},
-		{"conflicting cl", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!", ErrProtocol},
-		{"conflicting cl list", "HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello!", ErrProtocol},
-		{"negative cl", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", ErrProtocol},
-		{"non-numeric cl", "HTTP/1.1 200 OK\r\nContent-Length: 1e3\r\n\r\n", ErrProtocol},
-		{"empty cl", "HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n", ErrProtocol},
-		{"empty cl list item", "HTTP/1.1 200 OK\r\nContent-Length: 5,\r\n\r\nhello", ErrProtocol},
-		{"huge cl", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n", ErrResponseTooLarge},
-		{"cl over limit", "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n", ErrResponseTooLarge},
-		{"identical oversized cl", "HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\nContent-Length: 020000000\r\n\r\n", ErrResponseTooLarge},
-		{"conflicting oversized cl", "HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\nContent-Length: 30000000\r\n\r\n", ErrProtocol},
-		{"conflicting huge cl list", "HTTP/1.1 200 OK\r\nContent-Length: 20000000, 99999999999999999999\r\n\r\n", ErrProtocol},
-		{"truncated body", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", ErrConnectionClosed},
-		{"conflicting content-encoding", "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\nContent-Length: 0\r\n\r\n", ErrProtocol},
-		{"duplicate content-encoding", "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", ErrProtocol},
+		{"te and cl", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n", ErrProtocol},
+		{"cl and te", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", ErrProtocol},
+		{"gzip te", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", ErrProtocol},
+		{"multi coding te", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", ErrProtocol},
+		{"duplicate te", "GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", ErrProtocol},
+		{"conflicting cl", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!", ErrProtocol},
+		{"conflicting cl list", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello!", ErrProtocol},
+		{"negative cl", "GET", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", ErrProtocol},
+		{"non-numeric cl", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 1e3\r\n\r\n", ErrProtocol},
+		{"empty cl", "GET", "HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n", ErrProtocol},
+		{"empty cl list item", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 5,\r\n\r\nhello", ErrProtocol},
+		{"huge cl", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n", ErrResponseTooLarge},
+		{"cl over limit", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\n\r\n", ErrResponseTooLarge},
+		{"identical oversized cl", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\nContent-Length: 020000000\r\n\r\n", ErrResponseTooLarge},
+		{"conflicting oversized cl", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\nContent-Length: 30000000\r\n\r\n", ErrProtocol},
+		{"conflicting huge cl list", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 20000000, 99999999999999999999\r\n\r\n", ErrProtocol},
+		{"truncated body", "GET", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", ErrConnectionClosed},
+		{"conflicting content-encoding", "GET", "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: br\r\nContent-Length: 0\r\n\r\n", ErrProtocol},
+		{"duplicate content-encoding", "GET", "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", ErrProtocol},
+		{"interim 100 with cl smuggling", "POST", "HTTP/1.1 100 Continue\r\nContent-Length: 47\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nSMUGGLED!", ErrProtocol},
+		{"interim 100 with zero cl", "POST", "HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ErrProtocol},
+		{"interim 103 with te", "GET", "HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ErrProtocol},
+		{"204 with non-zero cl", "GET", "HTTP/1.1 204 No Content\r\nContent-Length: 46\r\n\r\n", ErrProtocol},
+		{"204 with huge cl", "GET", "HTTP/1.1 204 No Content\r\nContent-Length: 99999999999\r\n\r\n", ErrProtocol},
+		{"204 with te chunked", "GET", "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", ErrProtocol},
+		{"head 204 with non-zero cl", "HEAD", "HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n", ErrProtocol},
+		{"304 with te and cl", "GET", "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", ErrProtocol},
+		{"304 with invalid te", "GET", "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip\r\n\r\n", ErrProtocol},
+		{"304 with conflicting cl", "GET", "HTTP/1.1 304 Not Modified\r\nContent-Length: 5, 6\r\n\r\n", ErrProtocol},
+		{"head with te and cl", "HEAD", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", ErrProtocol},
+		{"head with conflicting cl", "HEAD", "HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\n", ErrProtocol},
+		{"head with negative cl", "HEAD", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", ErrProtocol},
+		{"unsupported encoding br on empty body", "GET", "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 0\r\n\r\n", ErrProtocol},
+		{"unsupported encoding list on empty body", "GET", "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, br\r\nContent-Length: 0\r\n\r\n", ErrProtocol},
+		{"unsupported encoding zstd on 204", "GET", "HTTP/1.1 204 No Content\r\nContent-Encoding: zstd\r\n\r\n", ErrProtocol},
+		{"unsupported encoding rejected before reading body", "GET", "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 16777216\r\n\r\n", ErrProtocol},
 	}
 	for _, tc := range cases {
-		p := parseRaw(t, "GET", tc.raw)
+		p := parseRaw(t, tc.method, tc.raw)
 		if !errors.Is(p.err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", tc.name, p.err, tc.want)
+		}
+		if tc.name == "unsupported encoding rejected before reading body" && cap(p.scratch) != 0 {
+			t.Errorf("unsupported encoding allocated scratch cap = %d, want 0", cap(p.scratch))
 		}
 	}
 }

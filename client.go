@@ -34,8 +34,10 @@ type Client struct {
 	headers Header // validated snapshot of the client-level headers
 	initErr error  // base URL or header error reported by Connect
 
-	connectMu sync.Mutex // serializes Connect and Close
-	session   atomic.Pointer[session]
+	mu          sync.Mutex // guards dialing and session publication/teardown
+	dialing     *dialAttempt
+	lastSession *session
+	session     atomic.Pointer[session]
 }
 
 // New creates a reusable client for baseURL ("http://host[:port]" or
@@ -62,50 +64,104 @@ func New(baseURL string, headers *Header) *Client {
 // Connect dials the base URL and starts a new session. It blocks until the
 // TCP (and TLS) connection is established, bounded by an internal 5 second
 // dial timeout, and never sends an HTTP request. It returns
-// ErrAlreadyConnected while a session is active.
+// ErrAlreadyConnected while a session or another Connect is active, or
+// ErrConnectionClosed if aborted by a concurrent Close.
 func (c *Client) Connect() error {
 	if c == nil {
 		fatalFn("rscl: Connect called on a nil *Client")
 		return ErrNotConnected
 	}
-	c.connectMu.Lock()
-	defer c.connectMu.Unlock()
+	c.mu.Lock()
 	if c.initErr != nil {
-		return c.initErr
+		err := c.initErr
+		c.mu.Unlock()
+		return err
 	}
-	if c.session.Load() != nil {
+	if c.session.Load() != nil || c.dialing != nil {
+		c.mu.Unlock()
 		return ErrAlreadyConnected
 	}
-	conn, err := dial(c.ep)
+	da := newDialAttempt()
+	c.dialing = da
+	c.mu.Unlock()
+
+	conn, err := dialAbortable(c.ep, da)
+
+	c.mu.Lock()
+	if da.isAborted() {
+		c.mu.Unlock()
+		if err == nil {
+			closeQuietly(conn)
+		}
+		c.mu.Lock()
+		c.dialing = nil
+		close(da.doneCh)
+		c.mu.Unlock()
+		return errClosedByCaller
+	}
 	if err != nil {
+		c.dialing = nil
+		close(da.doneCh)
+		c.mu.Unlock()
 		return err
 	}
 	s := newSession(c, conn)
+	c.dialing = nil
+	c.lastSession = s
 	c.session.Store(s)
 	s.start()
+	close(da.doneCh)
+	c.mu.Unlock()
 	return nil
 }
 
-// Close immediately tears down the active session and waits for its
-// background goroutines to exit. Queued and in-flight requests return
-// ErrConnectionClosed. Close is a no-op returning nil when not connected.
+// Close immediately aborts any in-flight Connect, tears down the active
+// session, and waits for its background goroutines to exit. Concurrent
+// Connect, queued, and in-flight requests return ErrConnectionClosed. Close is
+// a no-op returning nil when not connected.
 func (c *Client) Close() error {
 	if c == nil {
 		fatalFn("rscl: Close called on a nil *Client")
 		return nil
 	}
-	c.connectMu.Lock()
-	defer c.connectMu.Unlock()
-	s := c.session.Load()
-	if s == nil {
-		return nil
+	var closeErr error
+	for {
+		c.mu.Lock()
+		da := c.dialing
+		active := c.session.Load()
+		last := c.lastSession
+		var dialConn net.Conn
+		if da != nil {
+			dialConn = da.markAborted()
+		}
+		c.mu.Unlock()
+
+		if da == nil && active == nil && last == nil {
+			return closeErr
+		}
+		if dialConn != nil {
+			closeQuietly(dialConn)
+		}
+		if da != nil {
+			<-da.doneCh
+		}
+		target := active
+		if target == nil {
+			target = last
+		}
+		if target != nil {
+			target.teardown(errClosedByCaller)
+			target.wg.Wait()
+			if active != nil && active.closeErr != nil && !errors.Is(active.closeErr, net.ErrClosed) && closeErr == nil {
+				closeErr = active.closeErr
+			}
+			c.mu.Lock()
+			if c.lastSession == target {
+				c.lastSession = nil
+			}
+			c.mu.Unlock()
+		}
 	}
-	s.teardown(errClosedByCaller)
-	s.wg.Wait()
-	if s.closeErr != nil && !errors.Is(s.closeErr, net.ErrClosed) {
-		return s.closeErr
-	}
-	return nil
 }
 
 // IsConnected reports whether a session is currently active.

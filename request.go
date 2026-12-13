@@ -68,18 +68,28 @@ func validateHeader(h *Header) error {
 	return nil
 }
 
-// validatePath checks that path is an absolute origin-form path without a
-// query, a fragment, whitespace, or control bytes.
+// validatePath checks that path is an absolute RFC 9112 origin-form path
+// containing strictly printable ASCII bytes, valid %XX escapes, and no query
+// or fragment delimiter.
 func validatePath(path string) error {
 	if path == "" || path[0] != '/' {
 		return fmt.Errorf("%w: path must start with \"/\"", ErrInvalidRequest)
 	}
 	for i := 0; i < len(path); i++ {
 		switch c := path[i]; {
-		case c <= 0x20 || c == 0x7f:
+		case c <= 0x20 || c >= 0x7f:
 			return fmt.Errorf("%w: forbidden byte 0x%02x in path", ErrInvalidRequest, c)
 		case c == '?' || c == '#':
 			return fmt.Errorf("%w: forbidden %q in path", ErrInvalidRequest, c)
+		case c == '%':
+			if i+2 >= len(path) {
+				return fmt.Errorf("%w: invalid percent-encoding in path", ErrInvalidRequest)
+			}
+			_, ok1 := unhex(path[i+1])
+			_, ok2 := unhex(path[i+2])
+			if !ok1 || !ok2 {
+				return fmt.Errorf("%w: invalid percent-encoding in path", ErrInvalidRequest)
+			}
 		}
 	}
 	return nil

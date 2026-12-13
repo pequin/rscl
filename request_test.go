@@ -176,6 +176,11 @@ func TestAppendRequestValidation(t *testing.T) {
 		{"space in path", "/a b", nil, nil, nil},
 		{"control in path", "/a\x01", nil, nil, nil},
 		{"del in path", "/a\x7f", nil, nil, nil},
+		{"non-ascii in path", "/non-ascii-\xff", nil, nil, nil},
+		{"trailing percent in path", "/%", nil, nil, nil},
+		{"incomplete percent in path", "/%2", nil, nil, nil},
+		{"invalid hex percent in path", "/%zz", nil, nil, nil},
+		{"half-valid hex percent in path", "/%0g", nil, nil, nil},
 		{"question mark in path", "/a?b=1", nil, nil, nil},
 		{"fragment in path", "/a#b", nil, nil, nil},
 		{"empty query key", "/", nil, emptyKey, nil},
@@ -195,6 +200,11 @@ func TestAppendRequestValidation(t *testing.T) {
 		if string(out) != "prefix" {
 			t.Errorf("%s: dst modified on error: %q", tc.name, out)
 		}
+	}
+
+	got := encodeForTest(t, "GET", "/v1/coins/BTC%2FUSDT%20spot", nil, nil, nil, nil)
+	if !strings.HasPrefix(got, "GET /v1/coins/BTC%2FUSDT%20spot HTTP/1.1\r\n") {
+		t.Fatalf("valid percent-encoded path rejected or altered: %q", got)
 	}
 }
 

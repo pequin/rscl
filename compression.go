@@ -50,14 +50,15 @@ func isGzipEncoding(contentEncoding string) (bool, error) {
 
 // decode decodes the wire body compressed according to contentEncoding into
 // dst[:0], reusing cap(dst) and growing on demand up to defaultMaxBodySize.
-// An empty wire body yields dst[:0] without decoding.
+// An empty wire body with a supported encoding yields dst[:0] without
+// allocating or touching the gzip reader.
 func (d *bodyDecoder) decode(dst, compressed []byte, contentEncoding string) ([]byte, error) {
-	if len(compressed) == 0 {
-		return dst[:0], nil
-	}
 	gz, err := isGzipEncoding(contentEncoding)
 	if err != nil {
 		return dst[:0], err
+	}
+	if len(compressed) == 0 {
+		return dst[:0], nil
 	}
 	if !gz {
 		return append(dst[:0], compressed...), nil

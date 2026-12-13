@@ -143,10 +143,15 @@ func TestDecodeGzipRecoversAfterCorruptStream(t *testing.T) {
 func TestDecodeEmptyBodyBypass(t *testing.T) {
 	var d bodyDecoder
 	dst := []byte("stale")
-	for _, enc := range []string{"gzip", "br", ""} {
+	for _, enc := range []string{"gzip", "x-gzip", "identity", ""} {
 		out, err := d.decode(dst, nil, enc)
 		if err != nil || len(out) != 0 || cap(out) != cap(dst) {
 			t.Fatalf("%q: err = %v, len = %d", enc, err, len(out))
+		}
+	}
+	for _, enc := range []string{"br", "zstd", "gzip, br"} {
+		if _, err := d.decode(dst, nil, enc); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("%q on empty body: err = %v, want ErrProtocol", enc, err)
 		}
 	}
 	if d.zr != nil {
