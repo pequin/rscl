@@ -59,7 +59,10 @@ type call struct {
 	err      error
 }
 
-var callPool sync.Pool
+// callPool is a pointer so that tests can give each synctest bubble its
+// own: a call holds a channel and a timer, which must not leave the
+// bubble that created them.
+var callPool = new(sync.Pool)
 
 func getCall() *call {
 	if c, _ := callPool.Get().(*call); c != nil {

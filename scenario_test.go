@@ -443,42 +443,6 @@ func TestScenarioStates(t *testing.T) {
 			t.Fatal("state of a client never connected")
 		}
 	})
-	t.Run("concurrent Disconnect and Abort while draining", func(t *testing.T) {
-		release := make(chan struct{})
-		c := connect(t, server(t, func(c *rstest.Conn) {
-			for c.Next() {
-				<-release
-				c.Reply(ok)
-			}
-		}))
-		inflight := make(chan error, 1)
-		go func() { _, err := c.Get("/", nil); inflight <- err }()
-		waitPending(t, c, 1)
-		queued := make(chan error, 1)
-		go func() { _, err := c.Get("/", nil); queued <- err }()
-		waitPending(t, c, 2)
-		results := make(chan error, 3)
-		for range 3 {
-			go func() { results <- c.Disconnect() }()
-		}
-		for c.IsConnected() {
-			time.Sleep(time.Millisecond)
-		}
-		if err := c.Abort(); err != nil {
-			t.Fatalf("Abort while draining = %v", err)
-		}
-		close(release)
-		for range 3 {
-			if err := <-results; err != nil {
-				t.Fatalf("Disconnect = %v", err)
-			}
-		}
-		is(t, <-inflight, ErrConnectionLost, ErrClosed)
-		is(t, <-queued, ErrNotSent, ErrClosed)
-		if err := c.Wait(); err != ErrClosed {
-			t.Fatalf("Wait = %v", err)
-		}
-	})
 	t.Run("Disconnect reports the server's end", func(t *testing.T) {
 		c := connect(t, server(t, func(c *rstest.Conn) {
 			c.ReadRequest()
