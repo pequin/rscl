@@ -12,38 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package rscl is a low-level, zero-dependency HTTP/1.1 REST client built
-// directly on net, crypto/tls, bufio, and compress/gzip without net/http.
+// Package rscl is an HTTP/1.1 client (RFC 9112) for one host over one
+// keep-alive connection, built on net and crypto/tls without the net/http
+// transport.
 //
-// A Client is bound to one base URL and keeps a single persistent
-// ("hot") keep-alive connection that the caller opens with Connect and
-// closes with Close. Requests are encoded on the caller's goroutine, queued
-// in FIFO order, and executed strictly one at a time over that connection
-// (no pipelining). Responses are fully buffered, gzip bodies are decoded
-// transparently, and Response objects come from an internal pool: call
-// Release once done with a Response to recycle its buffers.
+// Model:
 //
-// rscl never reconnects, retries, follows redirects, or sends background
-// traffic. All timeouts and size limits are fixed internally, every error
-// is returned directly to the caller, and non-2xx status codes are returned
-// as regular responses rather than errors.
+//   - One *Client serves one host and holds at most one connection. It is
+//     reusable: Connect → requests → end of session → Connect → …
+//   - Requests from any number of goroutines are queued and sent one at a
+//     time, in order; the next request goes out after the whole response to
+//     the previous one has been read. There is no pipelining.
+//   - Every request gets exactly one outcome: a response or one error. The
+//     error tells whether the server can have received the request
+//     (ErrNotSent: it cannot; ErrConnectionLost: unknown).
+//   - The package never retries and never reconnects. Wait returns why a
+//     session ended.
+//   - gzip is always offered; the server decides whether to use it.
+//   - Programmer errors (invalid URL, invalid options, a copied Client)
+//     terminate the process through log.Fatal.
 //
-// Typical usage:
-//
-//	var h rscl.Header
-//	h.Set("X-Api-Key", key)
-//	c := rscl.New("https://api.example.com", &h)
-//	if err := c.Connect(); err != nil {
-//		return err
-//	}
-//	defer c.Close()
-//
-//	var q rscl.Query
-//	q.Set("symbol", "BTCUSDT")
-//	resp, err := c.Get("/api/v3/ticker/price", nil, &q)
-//	if err != nil {
-//		return err
-//	}
-//	defer resp.Release()
-//	fmt.Println(resp.StatusCode, string(resp.Body))
+// All methods are safe for concurrent use by multiple goroutines.
 package rscl
