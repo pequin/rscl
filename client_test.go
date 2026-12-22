@@ -226,9 +226,6 @@ func TestInvalidRequest(t *testing.T) {
 		{Method: "GET", Path: "/a b"},
 		{Method: "GET", Path: "/", Body: []byte("x")},
 		{Method: "GET", Path: "/", Query: new(Query).Set("", "x")},
-		{Method: "GET", Path: "/", Header: Header("Host", "evil")},
-		{Method: "GET", Path: "/", Header: Header("X-Ok", "1").Set("Bad Name", "x")},
-		{Method: "GET", Path: "/", Header: Header("X-A", "a\r\nInjected: 1")},
 		{Method: "GET", Path: "/", Timeout: -time.Second},
 	}
 	for _, r := range bad {
@@ -255,8 +252,19 @@ func TestProgrammerErrors(t *testing.T) {
 	}
 	expectFatal(t, func() { New("http://h", nil) })
 	expectFatal(t, func() { New("http://h", (*Headers)(nil)) })
-	expectFatal(t, func() { New("http://h", Header("Content-Length", "1")) })
-	expectFatal(t, func() { New("http://h", Header("A", "1").Set("B", " padded")) })
+	// An invalid header fails at once, wherever the Headers will go.
+	for _, f := range []func(){
+		func() { Header("Content-Length", "1") },
+		func() { Header("Host", "evil") },
+		func() { Header("A", "1").Set("B", " padded") },
+		func() { Header("Bad Name", "x") },
+		func() { Header("X-A", "a\r\nInjected: 1") },
+		func() { new(Headers).Set("", "x") },
+	} {
+		if msg := expectFatal(t, f); strings.Contains(msg, "http1") {
+			t.Errorf("internal package in the message: %s", msg)
+		}
+	}
 	expectFatal(t, func() { HandshakeTimeout(0) })
 	expectFatal(t, func() { RequestTimeout(-1) })
 	expectFatal(t, func() { ResponseLimit(0) })

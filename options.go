@@ -80,7 +80,6 @@ func (f optionFunc) apply(c *config) { f(c) }
 // The zero value is an empty set.
 type Headers struct {
 	fields []http1.Field
-	err    error // the first invalid Set
 }
 
 // Header creates a set of headers with the first header name: value:
@@ -100,8 +99,7 @@ func Header(name, value string) *Headers {
 // characters or leading or trailing whitespace, or the name is one the
 // client manages (Host, Content-Length, Transfer-Encoding, Connection,
 // Keep-Alive, Proxy-Connection, Upgrade, TE, Trailer, Accept-Encoding,
-// Expect) — is not stored; it makes New fail with log.Fatal and a request
-// carrying h fail with ErrInvalidRequest.
+// Expect) — is a programmer error: log.Fatal at the call of Header or Set.
 func (h *Headers) Set(name, value string) *Headers {
 	if h == nil {
 		fatal("Set on a nil *Headers")
@@ -112,9 +110,7 @@ func (h *Headers) Set(name, value string) *Headers {
 		f.Name = http1.CanonicalName(name)
 	}
 	if err := http1.ValidateField(f); err != nil {
-		if h.err == nil {
-			h.err = invalid(err)
-		}
+		fatal("Header: %s", strings.TrimPrefix(err.Error(), http1.ErrInvalid.Error()+": "))
 		return h
 	}
 	for i := range h.fields {
@@ -128,12 +124,8 @@ func (h *Headers) Set(name, value string) *Headers {
 }
 
 func (h *Headers) apply(c *config) {
-	switch {
-	case h == nil:
+	if h == nil {
 		fatal("New: nil *Headers")
-		return
-	case h.err != nil:
-		fatal("New: %v", h.err)
 		return
 	}
 	for _, f := range h.fields {

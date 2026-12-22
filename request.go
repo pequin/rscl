@@ -75,9 +75,6 @@ func (c *Client) Do(req *Request) (*Response, error) {
 		hr.Query = req.Query.fields
 	}
 	if h := req.Header; h != nil {
-		if h.err != nil {
-			return nil, h.err
-		}
 		hr.Extra = h.fields
 	}
 	if err := hr.Validate(); err != nil {
