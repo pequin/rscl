@@ -22,8 +22,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -610,4 +612,51 @@ func TestBodyCopied(t *testing.T) {
 	if s := <-got; s != "original" {
 		t.Fatalf("server got %q", s)
 	}
+}
+
+func TestOptions(t *testing.T) {
+	t.Run("RequestTimeout", func(t *testing.T) {
+		c := connect(t, server(t, func(c *rstest.Conn) { c.ReadRequest(); c.Drain() }), RequestTimeout(50*time.Millisecond))
+		_, err := c.Get("/", nil)
+		is(t, err, ErrTimeout, ErrConnectionLost)
+	})
+	t.Run("headers of several options merge, the later wins", func(t *testing.T) {
+		got := make(chan *rstest.Request, 1)
+		c := connect(t, server(t, func(c *rstest.Conn) {
+			r, _ := c.ReadRequest()
+			got <- r
+			c.Reply(ok)
+			c.Drain()
+		}), Header("X-A", "1").Set("X-B", "2"), Header("x-a", "3"))
+		get(t, c)
+		r := <-got
+		if r.Header.Values("X-A")[0] != "3" || len(r.Header.Values("X-A")) != 1 || r.Header.Get("X-B") != "2" {
+			t.Fatalf("headers %v", r.Header)
+		}
+	})
+	t.Run("Proxy", func(t *testing.T) {
+		target := server(t, func(c *rstest.Conn) { c.Serve(ok) })
+		var connects atomic.Int32
+		proxy := rstest.NewServer(t, func(c *rstest.Conn) {
+			r, err := c.ReadRequest()
+			if err != nil || r.Method != http.MethodConnect {
+				return
+			}
+			connects.Add(1)
+			up, err := net.Dial("tcp", r.Host)
+			if err != nil {
+				return
+			}
+			defer up.Close()
+			c.Reply("HTTP/1.1 200 Connection established\r\n\r\n")
+			go func() { io.Copy(up, c); up.Close() }()
+			io.Copy(c, up)
+		})
+		proxyURL, _ := url.Parse(proxy.URL)
+		c := connect(t, target, Proxy(http.ProxyURL(proxyURL)))
+		get(t, c)
+		if connects.Load() != 1 {
+			t.Fatalf("%d CONNECT requests", connects.Load())
+		}
+	})
 }

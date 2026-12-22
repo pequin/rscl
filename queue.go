@@ -42,17 +42,40 @@ func putWire(b *[]byte) {
 
 // call is one queued request and its outcome.
 //
-// The encoded request belongs to whoever takes the call out of the queue:
-// the writer, which returns it to the pool after writing it, or the one
-// that removes it unsent (an expired deadline, the end of the session).
+// A call has two references: Do's, and the one of whoever takes the call
+// out of the queue — the writer, or the one that removes it unsent (an
+// expired deadline, the end of the session). The encoded request belongs
+// to the second. The last reference released returns the call to the
+// pool, so a call is never reused while a goroutine can still touch it.
 type call struct {
 	wire     *[]byte
 	deadline time.Time
+	timer    *time.Timer // Do's deadline while queued; kept across reuse
+	refs     atomic.Int32
 
 	finished atomic.Bool   // the outcome is set; the first CAS wins
 	ready    chan struct{} // receives once the outcome is set
 	resp     *Response
 	err      error
+}
+
+var callPool sync.Pool
+
+func getCall() *call {
+	if c, _ := callPool.Get().(*call); c != nil {
+		return c
+	}
+	return &call{ready: make(chan struct{}, 1)}
+}
+
+// releaseCall drops a reference to c; the last one returns c to the pool.
+func releaseCall(c *call) {
+	if c.refs.Add(-1) != 0 {
+		return
+	}
+	c.wire, c.resp, c.err = nil, nil, nil
+	c.finished.Store(false)
+	callPool.Put(c)
 }
 
 // queue is the FIFO of requests waiting for the writer, under a mutex

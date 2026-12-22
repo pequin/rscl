@@ -96,24 +96,35 @@ func (c *Client) Do(req *Request) (*Response, error) {
 
 	wire := getWire()
 	*wire = http1.AppendRequest(*wire, &hr)
-	call := &call{wire: wire, deadline: time.Now().Add(timeout), ready: make(chan struct{}, 1)}
+	call := getCall()
+	call.wire = wire
+	call.deadline = time.Now().Add(timeout)
+	call.refs.Store(2)
 	if err := s.enqueue(call); err != nil {
 		putWire(wire)
+		call.refs.Store(1)
+		releaseCall(call)
 		return nil, err
 	}
 
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+	if call.timer == nil {
+		call.timer = time.NewTimer(timeout)
+	} else {
+		call.timer.Reset(timeout)
+	}
 	select {
 	case <-call.ready:
-	case <-timer.C:
+	case <-call.timer.C:
 		if s.q.remove(call) {
 			s.unsent(call, wrap(ErrNotSent, ErrTimeout))
 		}
 		// Otherwise the writer has it; the socket deadlines bound it.
 		<-call.ready
 	}
-	return call.resp, call.err
+	call.timer.Stop() // Go 1.23+: no stale tick survives Stop
+	resp, err := call.resp, call.err
+	releaseCall(call)
+	return resp, err
 }
 
 // Get sends a GET request. query may be nil.

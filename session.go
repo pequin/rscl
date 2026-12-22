@@ -66,6 +66,8 @@ type session struct {
 	dying chan struct{} // closed when the session ends
 	dead  chan struct{} // closed when both goroutines exited and every call has an outcome
 
+	readerDone chan struct{} // closed when the reader exits
+
 	mu       sync.Mutex
 	inflight *call // set by the writer before it writes, cleared by the reader
 	reason   error // why the session ended; set once
@@ -77,6 +79,7 @@ type session struct {
 	br   *bufio.Reader
 	rd   *http1.Reader
 	gz   gzipx.Decoder
+	head http1.Head
 	wire []byte // compressed body
 }
 
@@ -91,6 +94,7 @@ func newSession(conn net.Conn, cfg *config, connected *atomic.Bool) *session {
 		done:       make(chan struct{}, 1),
 		dying:      make(chan struct{}),
 		dead:       make(chan struct{}),
+		readerDone: make(chan struct{}),
 	}
 	for {
 		tc, ok := s.raw.(*tls.Conn)
@@ -160,10 +164,12 @@ func (s *session) finish(c *call, resp *Response, err error) bool {
 	return true
 }
 
-// unsent finishes a call that never reached the writer's Write.
+// unsent finishes a call taken out of the queue that never reached the
+// writer's Write, and releases the reference of the one who took it.
 func (s *session) unsent(c *call, err error) {
 	putWire(c.wire)
 	s.finish(c, nil, err)
+	releaseCall(c)
 }
 
 // end ends the session for reason; only the first call counts. The queued
@@ -274,15 +280,28 @@ func (s *session) writer() {
 		if err != nil {
 			s.end(ioError(err), false)
 			s.finish(c, nil, callError(s.cause(), n > 0))
+			s.releaseInflight(c)
 			return
 		}
 		select {
 		case <-s.done:
+			// The reader finished c before the signal and no longer
+			// touches it.
+			releaseCall(c)
 		case <-s.dying:
 			s.finish(c, nil, callError(s.cause(), true))
+			s.releaseInflight(c)
 			return
 		}
 	}
+}
+
+// releaseInflight releases the writer's reference to the call in flight
+// once the reader, which may still hold it, has exited. The session has
+// ended, so the reader's I/O fails and it exits soon.
+func (s *session) releaseInflight(c *call) {
+	<-s.readerDone
+	releaseCall(c)
 }
 
 // closeGracefully ends a drained session: TLS close_notify, bounded by
@@ -301,6 +320,7 @@ func (s *session) closeGracefully() {
 
 func (s *session) reader() {
 	defer s.exit()
+	defer close(s.readerDone)
 	for {
 		_, err := s.br.Peek(1)
 		s.mu.Lock()
@@ -348,15 +368,15 @@ func serverClosed(err error) error {
 // read reads one response. closing reports that the server closes the
 // connection after it.
 func (s *session) read() (_ *Response, closing bool, err error) {
-	var h http1.Head
-	if err := s.rd.ReadHead(&h); err != nil {
+	h := &s.head
+	if err := s.rd.ReadHead(h); err != nil {
 		return nil, false, readError(err)
 	}
 	resp := getResponse()
 	resp.Status = h.Status
 	resp.header = append(resp.header[:0], h.Header...)
 	if h.Gzip {
-		s.wire, err = s.rd.ReadBody(&h, s.wire[:0])
+		s.wire, err = s.rd.ReadBody(h, s.wire[:0])
 		if err == nil {
 			resp.Body, err = s.gz.Decode(resp.Body[:0], s.wire, s.limit)
 		}
@@ -364,7 +384,7 @@ func (s *session) read() (_ *Response, closing bool, err error) {
 			s.wire = nil
 		}
 	} else {
-		resp.Body, err = s.rd.ReadBody(&h, resp.Body[:0])
+		resp.Body, err = s.rd.ReadBody(h, resp.Body[:0])
 	}
 	if err != nil {
 		resp.Release()
