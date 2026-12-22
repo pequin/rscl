@@ -15,7 +15,6 @@
 package rscl
 
 import (
-	"bufio"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -27,6 +26,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pequin/rscl/internal/rstest"
 )
 
 // expectFatal runs fn and reports whether it hit a programmer error.
@@ -289,43 +290,12 @@ func TestHeadersSet(t *testing.T) {
 	}
 }
 
-// rawServer serves one connection with handle and returns its address.
-func rawServer(t *testing.T, handle func(conn net.Conn, br *bufio.Reader)) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	t.Cleanup(func() { ln.Close(); <-done })
-	go func() {
-		defer close(done)
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		handle(conn, bufio.NewReader(conn))
-	}()
-	return "http://" + ln.Addr().String()
-}
-
-// readRequest reads one request and returns it, or nil at the end.
-func readRequest(br *bufio.Reader) *http.Request {
-	r, err := http.ReadRequest(br)
-	if err != nil {
-		return nil
-	}
-	io.Copy(io.Discard, r.Body)
-	return r
-}
-
-const ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+const ok = rstest.OK
 
 func TestServerClosesIdle(t *testing.T) {
-	url := rawServer(t, func(conn net.Conn, br *bufio.Reader) {
-		readRequest(br)
-		io.WriteString(conn, ok)
+	url := server(t, func(c *rstest.Conn) {
+		c.ReadRequest()
+		c.Reply(ok)
 	})
 	c := connect(t, url)
 	resp, err := c.Get("/", nil)
@@ -345,11 +315,11 @@ func TestServerClosesIdle(t *testing.T) {
 
 func TestConnectionClose(t *testing.T) {
 	release := make(chan struct{})
-	url := rawServer(t, func(conn net.Conn, br *bufio.Reader) {
-		readRequest(br)
+	url := server(t, func(c *rstest.Conn) {
+		c.ReadRequest()
 		<-release
-		io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
-		io.Copy(io.Discard, br)
+		c.Reply("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+		c.Drain()
 	})
 	c := connect(t, url)
 	first := make(chan error, 1)
@@ -386,10 +356,10 @@ func waitPending(t *testing.T, c *Client, n int) {
 
 func TestTimeoutInQueue(t *testing.T) {
 	release := make(chan struct{})
-	url := rawServer(t, func(conn net.Conn, br *bufio.Reader) {
-		for readRequest(br) != nil {
+	url := server(t, func(c *rstest.Conn) {
+		for c.Next() {
 			<-release
-			io.WriteString(conn, ok)
+			c.Reply(ok)
 		}
 	})
 	c := connect(t, url)
@@ -418,9 +388,9 @@ func TestTimeoutInQueue(t *testing.T) {
 }
 
 func TestTimeoutInFlight(t *testing.T) {
-	url := rawServer(t, func(conn net.Conn, br *bufio.Reader) {
-		readRequest(br)
-		io.Copy(io.Discard, br) // never answers
+	url := server(t, func(c *rstest.Conn) {
+		c.ReadRequest()
+		c.Drain() // never answers
 	})
 	c := connect(t, url)
 	queued := make(chan error, 1)
@@ -439,9 +409,9 @@ func TestTimeoutInFlight(t *testing.T) {
 }
 
 func TestAbort(t *testing.T) {
-	url := rawServer(t, func(conn net.Conn, br *bufio.Reader) {
-		readRequest(br)
-		io.Copy(io.Discard, br)
+	url := server(t, func(c *rstest.Conn) {
+		c.ReadRequest()
+		c.Drain()
 	})
 	c := connect(t, url)
 	inflight := make(chan error, 1)
@@ -465,10 +435,10 @@ func TestAbort(t *testing.T) {
 
 func TestDisconnectDrains(t *testing.T) {
 	release := make(chan struct{})
-	url := rawServer(t, func(conn net.Conn, br *bufio.Reader) {
-		for readRequest(br) != nil {
+	url := server(t, func(c *rstest.Conn) {
+		for c.Next() {
 			<-release
-			io.WriteString(conn, ok)
+			c.Reply(ok)
 		}
 	})
 	c := connect(t, url)
@@ -585,10 +555,10 @@ func TestConnectErrors(t *testing.T) {
 }
 
 func TestProtocolError(t *testing.T) {
-	url := rawServer(t, func(conn net.Conn, br *bufio.Reader) {
-		readRequest(br)
-		io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n")
-		io.Copy(io.Discard, br)
+	url := server(t, func(c *rstest.Conn) {
+		c.ReadRequest()
+		c.Reply("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n")
+		c.Drain()
 	})
 	c := connect(t, url)
 	_, err := c.Get("/", nil)
@@ -600,18 +570,18 @@ func TestProtocolError(t *testing.T) {
 }
 
 func TestUnsolicitedBytes(t *testing.T) {
-	url := rawServer(t, func(conn net.Conn, br *bufio.Reader) {
-		io.WriteString(conn, ok)
-		io.Copy(io.Discard, br)
+	url := server(t, func(c *rstest.Conn) {
+		c.Reply(ok)
+		c.Drain()
 	})
 	c := connect(t, url)
 	is(t, c.Wait(), ErrProtocol)
 }
 
 func TestQueueFull(t *testing.T) {
-	url := rawServer(t, func(conn net.Conn, br *bufio.Reader) {
-		readRequest(br)
-		io.Copy(io.Discard, br)
+	url := server(t, func(c *rstest.Conn) {
+		c.ReadRequest()
+		c.Drain()
 	})
 	c := connect(t, url, RequestQueue(2))
 	for i := range 2 {
