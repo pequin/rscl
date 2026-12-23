@@ -45,6 +45,7 @@ func modelScenarios() int {
 // modelStats counts outcomes over all scenarios.
 type modelStats struct {
 	ok, notSent, lost, timeout, other, breaks atomic.Int64
+	connectRetries                            atomic.Int64
 }
 
 // TestModel runs random scenarios against a server that answers, delays,
@@ -67,8 +68,8 @@ func TestModel(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	t.Logf("%d scenarios: ok %d, not sent %d, lost %d, timeout %d, not connected %d; sessions ended %d",
-		n, stats.ok.Load(), stats.notSent.Load(), stats.lost.Load(), stats.timeout.Load(), stats.other.Load(), stats.breaks.Load())
+	t.Logf("%d scenarios: ok %d, not sent %d, lost %d, timeout %d, not connected %d; sessions ended %d; Connect retries %d",
+		n, stats.ok.Load(), stats.notSent.Load(), stats.lost.Load(), stats.timeout.Load(), stats.other.Load(), stats.breaks.Load(), stats.connectRetries.Load())
 }
 
 // The server's action for a request.
@@ -140,9 +141,21 @@ func modelScenario(t *testing.T, seed uint64, stats *modelStats) {
 	defer srv.Close()
 
 	c := New(srv.URL, RequestQueue(64))
-	if err := c.Connect(); err != nil {
-		t.Error(err)
-		return
+	// A long run can exhaust the local ports (Windows keeps about 16 000,
+	// each in TIME_WAIT for a while after the client closes): that is the
+	// environment, not the client, so the first Connect retries for a
+	// while, like the controller below.
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		err := c.Connect()
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Error(err)
+			return
+		}
+		stats.connectRetries.Add(1)
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	const workers, perWorker = 4, 6
