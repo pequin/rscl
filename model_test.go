@@ -142,10 +142,10 @@ func modelScenario(t *testing.T, seed uint64, stats *modelStats) {
 
 	c := New(srv.URL, RequestQueue(64))
 	// A long run can exhaust the local ports (Windows keeps about 16 000,
-	// each in TIME_WAIT for a while after the client closes): that is the
-	// environment, not the client, so the first Connect retries for a
-	// while, like the controller below.
-	for deadline := time.Now().Add(10 * time.Second); ; {
+	// each in TIME_WAIT for up to two minutes after the client closes):
+	// that is the environment, not the client, so the first Connect
+	// retries for longer than TIME_WAIT lasts.
+	for deadline := time.Now().Add(3 * time.Minute); ; {
 		err := c.Connect()
 		if err == nil {
 			break
