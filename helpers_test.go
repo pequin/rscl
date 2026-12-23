@@ -15,8 +15,10 @@
 package rscl
 
 import (
+	"errors"
 	"os"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -61,4 +63,12 @@ func server(t *testing.T, handler func(*rstest.Conn)) string {
 	t.Helper()
 	leakcheck(t)
 	return rstest.NewServer(t, handler).URL
+}
+
+// isReset reports a connection reset by the peer: ECONNRESET, or
+// WSAECONNRESET (10054) on Windows, which errors.Is does not match with
+// syscall.ECONNRESET.
+func isReset(err error) bool {
+	var errno syscall.Errno
+	return errors.As(err, &errno) && (errno == syscall.ECONNRESET || runtime.GOOS == "windows" && errno == 10054)
 }

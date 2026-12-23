@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -162,7 +163,7 @@ func TestCutAfter(t *testing.T) {
 					t.Fatalf("got %d bytes, %v; want 10, EOF", len(got), err)
 				}
 			case RST:
-				if len(got) > 10 || !errors.Is(err, syscall.ECONNRESET) {
+				if len(got) > 10 || !isReset(err) {
 					t.Fatalf("got %d bytes, %v; want ≤ 10, ECONNRESET", len(got), err)
 				}
 			}
@@ -184,7 +185,7 @@ func TestCutNow(t *testing.T) {
 	c2 := dial(t, p)
 	waitConns(t, p, 1)
 	p.Cut(RST)
-	if _, err := c2.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
+	if _, err := c2.Read(make([]byte, 1)); !isReset(err) {
 		t.Fatalf("read = %v", err)
 	}
 }
@@ -253,4 +254,12 @@ func TestClose(t *testing.T) {
 	if _, err := net.Dial("tcp", p.Addr); err == nil {
 		t.Fatal("dial after Close succeeded")
 	}
+}
+
+// isReset reports a connection reset by the peer: ECONNRESET, or
+// WSAECONNRESET (10054) on Windows, which errors.Is does not match with
+// syscall.ECONNRESET.
+func isReset(err error) bool {
+	var errno syscall.Errno
+	return errors.As(err, &errno) && (errno == syscall.ECONNRESET || runtime.GOOS == "windows" && errno == 10054)
 }

@@ -23,7 +23,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -227,7 +226,10 @@ func TestScenarioClosedWhileIdle(t *testing.T) {
 		}))
 		get(t, c)
 		err := c.Wait()
-		is(t, err, ErrServerClosed, syscall.ECONNRESET)
+		is(t, err, ErrServerClosed)
+		if !isReset(err) {
+			t.Fatalf("err = %v, want a connection reset", err)
+		}
 	})
 	t.Run("TLS", func(t *testing.T) {
 		leakcheck(t)
